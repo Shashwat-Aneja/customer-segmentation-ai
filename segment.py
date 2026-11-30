@@ -432,6 +432,7 @@ def segment_customers(csv_file, n_clusters=3, auto_clusters=False, max_display_r
         df = assign_segment_names(df)
         quality_score = segmentation_silhouette_score(scaled_features, labels, random_state=random_state)
         df.attrs["silhouette_score"] = quality_score
+        df.attrs["random_state"] = random_state
         df.attrs["cluster_count"] = n_clusters
         if weight_options:
             df.attrs["feature_weights"] = dict(zip(FEATURE_COLUMNS, weights))
@@ -481,6 +482,7 @@ def export_segment_summary(result, output_path):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"segments": summarize_segments(result).to_dict(orient="records"),
                "silhouette_score": result.attrs.get("silhouette_score")}
+    payload["model_configuration"] = {"cluster_count": result.attrs.get("cluster_count"), "random_state": result.attrs.get("random_state"), "feature_weights": result.attrs.get("feature_weights", {name: 1.0 for name in FEATURE_COLUMNS})}
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output_path.parent, delete=False) as handle:

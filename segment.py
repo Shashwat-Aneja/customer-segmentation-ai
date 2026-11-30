@@ -101,7 +101,38 @@ def _local_csv_source(source):
         yield raw
 
 
-def _read_csv_input(csv_file, delimiter=",", max_rows=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, **options):
+def _validate_column_map(column_map):
+    if column_map is None:
+        return {}
+    if not isinstance(column_map, dict) or any(not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip() for k, v in column_map.items()):
+        raise ValueError("column_map must map non-empty source names to non-empty destination names.")
+    if len(set(column_map.values())) != len(column_map):
+        raise ValueError("Column mapping destinations must be unique.")
+    return dict(column_map)
+
+
+def _source_column(name, column_map):
+    return next((source for source, target in column_map.items() if target == name), name)
+
+
+def _rename_input_columns(frame, column_map):
+    if not column_map:
+        return frame
+    if set(column_map).difference(frame.columns):
+        raise ValueError("A mapped source column was not found.")
+    frame = frame.rename(columns=column_map)
+    if not frame.columns.is_unique:
+        raise ValueError("Column mapping would create duplicate output columns.")
+    return frame
+
+
+def _read_csv_input(csv_file, delimiter=",", max_rows=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None, **options):
+    column_map = _validate_column_map(column_map)
+    if column_map:
+        options = dict(options)
+        for key in ("dtype", "converters"):
+            if isinstance(options.get(key), dict):
+                options[key] = {_source_column(name, column_map): value for name, value in options[key].items()}
     if not isinstance(skip_initial_space, bool):
         raise ValueError("skip_initial_space must be a boolean.")
     if encoding not in ("utf-8", "utf-8-sig", "cp1252", "latin-1"):
@@ -133,6 +164,7 @@ def _read_csv_input(csv_file, delimiter=",", max_rows=None, encoding="utf-8", ma
             frame = pd.read_csv(csv_file, **({"skipinitialspace": True} if skip_initial_space else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **options, **({"sep": delimiter} if delimiter != "," else {}))
         except (EOFError, lzma.LZMAError, zlib.error, csv.Error) as exc:
             raise ValueError("CSV input is corrupt or incomplete, or its header exceeds parser limits.") from exc
+        frame = _rename_input_columns(frame, column_map)
         if max_rows is not None and len(frame) > max_rows:
             raise ValueError("CSV input exceeds the configured row limit.")
         return frame
@@ -330,7 +362,7 @@ def select_cluster_count(features, max_clusters=6, random_state=42, feature_weig
     return best_count
 
 
-def segment_customers(csv_file, n_clusters=3, auto_clusters=False, max_display_rows=20, delimiter=",", random_state=42, id_column=None, include_distances=False, max_rows=None, auto_max_clusters=6, spend_weight=1.0, visits_weight=1.0, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False):
+def segment_customers(csv_file, n_clusters=3, auto_clusters=False, max_display_rows=20, delimiter=",", random_state=42, id_column=None, include_distances=False, max_rows=None, auto_max_clusters=6, spend_weight=1.0, visits_weight=1.0, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None):
     try:
         weights = [spend_weight, visits_weight]
         if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float)) or not np.isfinite(v) or not 1e-12 <= v <= 1000 for v in weights):
@@ -347,7 +379,7 @@ def segment_customers(csv_file, n_clusters=3, auto_clusters=False, max_display_r
             raise ValueError("max_display_rows must be a positive integer.")
         if id_column is not None and (not isinstance(id_column, str) or not id_column.strip() or id_column in FEATURE_COLUMNS or id_column in {"segment", "segment_name"}):
             raise ValueError("Customer ID column must be a distinct source identifier.")
-        df = _read_csv_input(csv_file, delimiter, **({"skip_initial_space": True} if skip_initial_space else {}), **({"expected_sha256": expected_sha256} if expected_sha256 is not None else {}), **({"max_bytes": max_bytes} if max_bytes is not None else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"max_rows": max_rows} if max_rows is not None else {}), **({"converters": {id_column: lambda value: "__id__" + value}} if id_column is not None else {}))
+        df = _read_csv_input(csv_file, delimiter, **({"column_map": column_map} if column_map is not None else {}), **({"skip_initial_space": True} if skip_initial_space else {}), **({"expected_sha256": expected_sha256} if expected_sha256 is not None else {}), **({"max_bytes": max_bytes} if max_bytes is not None else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"max_rows": max_rows} if max_rows is not None else {}), **({"converters": {id_column: lambda value: "__id__" + value}} if id_column is not None else {}))
         if id_column is not None:
             if id_column not in df.columns:
                 raise ValueError("Customer ID column was not found.")
@@ -493,7 +525,14 @@ def main(argv=None):
     parser.add_argument("--max-input-bytes", type=int, help="Snapshot and bound each decompressed CSV input (1..67108864 bytes)")
     parser.add_argument("--expect-input-sha256", help="Require the main CSV input to match this SHA-256 of decompressed bytes")
     parser.add_argument("--skip-initial-space", action="store_true", help="Ignore spaces after delimiters consistently in headers and data")
+    parser.add_argument("--rename-column", action="append", default=[], metavar="SOURCE=TARGET", help="Map supplier column names to canonical names; repeatable")
     args = parser.parse_args(argv)
+    args.column_map = {}
+    for specification in args.rename_column:
+        source, separator, target = specification.partition("=")
+        if not separator or not source.strip() or not target.strip() or source in args.column_map:
+            parser.error("--rename-column requires unique SOURCE=TARGET mappings")
+        args.column_map[source] = target
     if args.max_input_bytes is not None and not 1 <= args.max_input_bytes <= 64 * 1024 * 1024:
         parser.error("--max-input-bytes must be from 1 to 67108864")
     if args.max_clusters is not None and (not args.auto_clusters or not 2 <= args.max_clusters <= 10):
@@ -544,6 +583,8 @@ def main(argv=None):
         options["expected_sha256"] = args.expect_input_sha256
     if args.skip_initial_space:
         options["skip_initial_space"] = True
+    if args.column_map:
+        options["column_map"] = args.column_map
     if args.max_input_rows is not None:
         options["max_rows"] = args.max_input_rows
     if delimiter != ",":

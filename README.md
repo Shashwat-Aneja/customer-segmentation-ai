@@ -83,3 +83,7 @@ Repeat `--rename-column SupplierName=canonical_name` to adapt supplier schemas w
 Segment summary JSON includes `model_configuration` with fitted cluster count, seed and feature weights, so exported quality/segment diagnostics retain the geometry and initialization settings used to produce them. Dataframe-only callers without fitted metadata receive null count/seed rather than invented settings.
 
 Input CSV dialects can use `--quotechar "'"` (single quote) or the default double quote; Python readers and processing APIs accept `quotechar`. Header validation, record-width checks and pandas share the selected dialect, including doubled quote escaping and quoted multiline fields. Every nonblank data record must match header width; missing fields and implicit-index shifts are rejected. Empty/whitespace-only source headers fail before generated pandas names. Existing row budgets also bound the structural scan; exports retain their existing dialect.
+
+`--strip-headers` / `strip_headers=True` trims surrounding supplier column-name whitespace before aliases, dtypes and identifier converters apply. Mapping source names refer to trimmed names. Collisions after trimming fail explicitly; default headers stay literal. Comparison/scoring inputs share the option. Raw byte/digest and structural checks still operate on the original input. Column mappings cannot introduce NUL characters.
+
+Header trimming requires inspectable local file paths or seekable streams; URL inputs fail with a controlled error before pandas network I/O when this option is selected.

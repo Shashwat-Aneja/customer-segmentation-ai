@@ -179,7 +179,15 @@ def _validate_expected_columns(expected_columns):
     return list(expected_columns)
 
 
-def _read_csv_input(csv_file, delimiter=",", max_rows=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None, quotechar=chr(34), strip_headers=False, compression="infer", max_columns=None, expected_columns=None, max_header_chars=None, keep_na_text=False, normalize_headers=False, na_values=None, max_record_chars=None, casefold_headers=False, input_columns=None, **options):
+def _read_csv_input(csv_file, delimiter=",", max_rows=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None, quotechar=chr(34), strip_headers=False, compression="infer", max_columns=None, expected_columns=None, max_header_chars=None, keep_na_text=False, normalize_headers=False, na_values=None, max_record_chars=None, casefold_headers=False, input_columns=None, decimal=".", thousands=None, max_field_chars=None, **options):
+    if max_field_chars is not None and (isinstance(max_field_chars, bool) or not isinstance(max_field_chars, int) or not 1 <= max_field_chars <= 16777216):
+        raise ValueError("max_field_chars must be an integer from 1 to 16777216.")
+    if thousands is not None and (not isinstance(thousands, str) or thousands not in (",", ".", " ", "'")):
+        raise ValueError("thousands must be a comma, dot, space or apostrophe.")
+    if thousands is not None and thousands == decimal:
+        raise ValueError("thousands and decimal separators must differ.")
+    if decimal not in (".", ","):
+        raise ValueError("decimal must be a dot or comma.")
     if input_columns is not None and (not isinstance(input_columns, (list, tuple)) or not 1 <= len(input_columns) <= 10000 or any(not isinstance(name, str) or not name.strip() or "\x00" in name for name in input_columns)):
         raise ValueError("input_columns must contain 1..10000 non-empty source column names without NUL.")
     if input_columns is not None and len(set(input_columns)) != len(input_columns):
@@ -245,7 +253,9 @@ def _read_csv_input(csv_file, delimiter=",", max_rows=None, encoding="utf-8", ma
                 raise ValueError("CSV input SHA-256 does not match the expected digest.")
         elif max_bytes is not None:
             csv_file = _snapshot_csv_input(csv_file, max_bytes, encoding)
-        input_headers = _reject_duplicate_headers(csv_file, delimiter, encoding=encoding, skip_initial_space=skip_initial_space, max_rows=max_rows, quotechar=quotechar, max_columns=max_columns, expected_columns=expected_columns, max_header_chars=max_header_chars, max_record_chars=max_record_chars)
+        input_headers = _reject_duplicate_headers(csv_file, delimiter, encoding=encoding, skip_initial_space=skip_initial_space, max_rows=max_rows, quotechar=quotechar, max_columns=max_columns, expected_columns=expected_columns, max_header_chars=max_header_chars, max_record_chars=max_record_chars, max_field_chars=max_field_chars)
+        if max_field_chars is not None and input_headers is None:
+            raise ValueError("Field character admission requires a local path or seekable stream, not a URL.")
         if max_record_chars is not None and input_headers is None:
             raise ValueError("Record character admission requires a local path or seekable stream, not a URL.")
         if max_header_chars is not None and input_headers is None:
@@ -278,7 +288,7 @@ def _read_csv_input(csv_file, delimiter=",", max_rows=None, encoding="utf-8", ma
             if set(input_columns).difference(input_headers):
                 raise ValueError("A selected input column was not found after header transforms.")
         try:
-            frame = pd.read_csv(csv_file, **({"usecols": input_columns} if input_columns is not None else {}), **({"na_values": na_values} if na_values is not None else {}), **({"keep_default_na": False} if keep_na_text else {}), **({"header": 0, "names": input_headers} if strip_headers or normalize_headers or casefold_headers else {}), **({"quotechar": quotechar} if quotechar != chr(34) else {}), **({"skipinitialspace": True} if skip_initial_space else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **options, **({"sep": delimiter} if delimiter != "," else {}))
+            frame = pd.read_csv(csv_file, **({"thousands": thousands} if thousands is not None else {}), **({"decimal": decimal} if decimal != "." else {}), **({"usecols": input_columns} if input_columns is not None else {}), **({"na_values": na_values} if na_values is not None else {}), **({"keep_default_na": False} if keep_na_text else {}), **({"header": 0, "names": input_headers} if strip_headers or normalize_headers or casefold_headers else {}), **({"quotechar": quotechar} if quotechar != chr(34) else {}), **({"skipinitialspace": True} if skip_initial_space else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **options, **({"sep": delimiter} if delimiter != "," else {}))
         except (EOFError, lzma.LZMAError, zlib.error, csv.Error) as exc:
             raise ValueError("CSV input is corrupt or incomplete, or its header exceeds parser limits.") from exc
         frame = _rename_input_columns(frame, column_map)
@@ -296,7 +306,7 @@ def escape_csv_formulas(frame):
     return frame.apply(lambda column: column.map(escape))
 
 
-def _validate_record_width(lines, headers, max_rows, delimiter=",", skip_initial_space=False, quotechar=chr(34), max_record_chars=None):
+def _validate_record_width(lines, headers, max_rows, delimiter=",", skip_initial_space=False, quotechar=chr(34), max_record_chars=None, max_field_chars=None):
     # Count syntax, not field contents: csv.reader imposes a process-global
     # field-size limit that must continue to apply only to the header.
     state = "start"
@@ -305,6 +315,7 @@ def _validate_record_width(lines, headers, max_rows, delimiter=",", skip_initial
     nonblank = False
     skip_lf = False
     record_chars = 0
+    field_chars = 0
     def finish():
         nonlocal count
         if nonblank:
@@ -323,8 +334,15 @@ def _validate_record_width(lines, headers, max_rows, delimiter=",", skip_initial
                 finish()
                 state, fields, nonblank = "start", 1, False
                 record_chars = 0
+                field_chars = 0
                 skip_lf = char == "\r"
                 continue
+            if state != "quoted" and char == delimiter:
+                field_chars = 0
+            else:
+                field_chars += 1
+                if max_field_chars is not None and field_chars > max_field_chars:
+                    raise ValueError("CSV field exceeds the configured character limit.")
             record_chars += 1
             if max_record_chars is not None and record_chars > max_record_chars:
                 raise ValueError("CSV record exceeds the configured character limit.")
@@ -332,7 +350,7 @@ def _validate_record_width(lines, headers, max_rows, delimiter=",", skip_initial
                 if char == quotechar:
                     state = "afterquote"
                 continue
-            if not char.isspace():
+            if char == delimiter or char not in " \t\r\n":
                 nonblank = True
             if state == "afterquote":
                 if char == quotechar:
@@ -355,7 +373,7 @@ def _validate_record_width(lines, headers, max_rows, delimiter=",", skip_initial
         raise csv.Error("Unexpected end of quoted record")
     finish()
 
-def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8", skip_initial_space=False, max_rows=None, quotechar=chr(34), max_columns=None, expected_columns=None, max_header_chars=None, max_record_chars=None):
+def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8", skip_initial_space=False, max_rows=None, quotechar=chr(34), max_columns=None, expected_columns=None, max_header_chars=None, max_record_chars=None, max_field_chars=None):
     """Inspect original UTF-8 CSV headers without taking ownership of streams."""
     header_admitted = False
     def header_lines(source):
@@ -425,7 +443,7 @@ def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8", skip_in
             if not chars:
                 return
             line = "".join(chars)
-            if not started and not line.strip():
+            if not started and not line.strip() and delimiter not in line:
                 continue
             started = True
             yield line
@@ -444,7 +462,7 @@ def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8", skip_in
                     raise ValueError("CSV header does not match the expected ordered source columns.")
                 if max_columns is not None and len(headers) > max_columns:
                     raise ValueError("CSV input exceeds the configured column limit.")
-                _validate_record_width(lines, headers, max_rows, delimiter, skip_initial_space, quotechar=quotechar, max_record_chars=max_record_chars)
+                _validate_record_width(lines, headers, max_rows, delimiter, skip_initial_space, quotechar=quotechar, max_record_chars=max_record_chars, max_field_chars=max_field_chars)
         except (EOFError, lzma.LZMAError, zlib.error, csv.Error) as exc:
             raise ValueError("CSV input is corrupt or incomplete, or its header exceeds parser limits.") from exc
     else:
@@ -462,7 +480,7 @@ def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8", skip_in
                 raise ValueError("CSV header does not match the expected ordered source columns.")
             if max_columns is not None and len(headers) > max_columns:
                 raise ValueError("CSV input exceeds the configured column limit.")
-            _validate_record_width(lines, headers, max_rows, delimiter, skip_initial_space, quotechar=quotechar, max_record_chars=max_record_chars)
+            _validate_record_width(lines, headers, max_rows, delimiter, skip_initial_space, quotechar=quotechar, max_record_chars=max_record_chars, max_field_chars=max_field_chars)
         except (EOFError, lzma.LZMAError, zlib.error, csv.Error) as exc:
             raise ValueError("CSV input is corrupt or incomplete, or its header exceeds parser limits.") from exc
         finally:
@@ -593,7 +611,7 @@ def select_cluster_count(features, max_clusters=6, random_state=42, feature_weig
     return best_count
 
 
-def segment_customers(csv_file, n_clusters=3, auto_clusters=False, max_display_rows=20, delimiter=",", random_state=42, id_column=None, include_distances=False, max_rows=None, auto_max_clusters=6, spend_weight=1.0, visits_weight=1.0, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None, quotechar=chr(34), strip_headers=False, compression="infer", max_columns=None, expected_columns=None, max_header_chars=None, keep_na_text=False, normalize_headers=False, na_values=None, max_record_chars=None, casefold_headers=False, input_columns=None):
+def segment_customers(csv_file, n_clusters=3, auto_clusters=False, max_display_rows=20, delimiter=",", random_state=42, id_column=None, include_distances=False, max_rows=None, auto_max_clusters=6, spend_weight=1.0, visits_weight=1.0, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None, quotechar=chr(34), strip_headers=False, compression="infer", max_columns=None, expected_columns=None, max_header_chars=None, keep_na_text=False, normalize_headers=False, na_values=None, max_record_chars=None, casefold_headers=False, input_columns=None, decimal=".", thousands=None, max_field_chars=None):
     try:
         weights = [spend_weight, visits_weight]
         if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float)) or not np.isfinite(v) or not 1e-12 <= v <= 1000 for v in weights):
@@ -610,7 +628,7 @@ def segment_customers(csv_file, n_clusters=3, auto_clusters=False, max_display_r
             raise ValueError("max_display_rows must be a positive integer.")
         if id_column is not None and (not isinstance(id_column, str) or not id_column.strip() or id_column in FEATURE_COLUMNS or id_column in {"segment", "segment_name"}):
             raise ValueError("Customer ID column must be a distinct source identifier.")
-        df = _read_csv_input(csv_file, delimiter, **({"input_columns": input_columns} if input_columns is not None else {}),  **({"casefold_headers": casefold_headers} if casefold_headers is not False else {}),  **({"max_record_chars": max_record_chars} if max_record_chars is not None else {}),  **({"na_values": na_values} if na_values is not None else {}),  **({"normalize_headers": normalize_headers} if normalize_headers is not False else {}),  **({"keep_na_text": keep_na_text} if keep_na_text is not False else {}),  **({"max_header_chars": max_header_chars} if max_header_chars is not None else {}),  **({"expected_columns": expected_columns} if expected_columns is not None else {}),  **({"max_columns": max_columns} if max_columns is not None else {}),  **({"compression": compression} if compression != "infer" else {}),  **({"strip_headers": strip_headers} if strip_headers is not False else {}), **({"quotechar": quotechar} if quotechar != chr(34) else {}), **({"column_map": column_map} if column_map is not None else {}), **({"skip_initial_space": skip_initial_space} if skip_initial_space is not False else {}), **({"expected_sha256": expected_sha256} if expected_sha256 is not None else {}), **({"max_bytes": max_bytes} if max_bytes is not None else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"max_rows": max_rows} if max_rows is not None else {}), **({"converters": {id_column: lambda value: "__id__" + value}} if id_column is not None else {}))
+        df = _read_csv_input(csv_file, delimiter, **({"max_field_chars": max_field_chars} if max_field_chars is not None else {}),  **({"thousands": thousands} if thousands is not None else {}),  **({"decimal": decimal} if decimal != "." else {}),  **({"input_columns": input_columns} if input_columns is not None else {}),  **({"casefold_headers": casefold_headers} if casefold_headers is not False else {}),  **({"max_record_chars": max_record_chars} if max_record_chars is not None else {}),  **({"na_values": na_values} if na_values is not None else {}),  **({"normalize_headers": normalize_headers} if normalize_headers is not False else {}),  **({"keep_na_text": keep_na_text} if keep_na_text is not False else {}),  **({"max_header_chars": max_header_chars} if max_header_chars is not None else {}),  **({"expected_columns": expected_columns} if expected_columns is not None else {}),  **({"max_columns": max_columns} if max_columns is not None else {}),  **({"compression": compression} if compression != "infer" else {}),  **({"strip_headers": strip_headers} if strip_headers is not False else {}), **({"quotechar": quotechar} if quotechar != chr(34) else {}), **({"column_map": column_map} if column_map is not None else {}), **({"skip_initial_space": skip_initial_space} if skip_initial_space is not False else {}), **({"expected_sha256": expected_sha256} if expected_sha256 is not None else {}), **({"max_bytes": max_bytes} if max_bytes is not None else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"max_rows": max_rows} if max_rows is not None else {}), **({"converters": {id_column: lambda value: "__id__" + value}} if id_column is not None else {}))
         if id_column is not None:
             if id_column not in df.columns:
                 raise ValueError("Customer ID column was not found.")
@@ -771,7 +789,12 @@ def main(argv=None):
     parser.add_argument("--max-record-chars", type=int, help="Bound each decoded raw data record, excluding record terminators (1..16777216)")
     parser.add_argument("--casefold-headers", action="store_true", help="Apply Unicode case folding to supplier column names before NFC/aliases; reject collisions")
     parser.add_argument("--input-column", action="append", help="Parse only selected source columns after header transforms and before aliases; repeatable")
+    parser.add_argument("--decimal", choices=[".", ","], default=".", help="Decimal marker for numeric source fields")
+    parser.add_argument("--thousands", choices=[",", ".", " ", "\'"], help="Grouping separator for numeric source fields; must differ from --decimal")
+    parser.add_argument("--max-field-chars", type=int, help="Bound raw decoded data-field characters, including quote syntax (1..16777216)")
     args = parser.parse_args(argv)
+    if args.max_field_chars is not None and not 1 <= args.max_field_chars <= 16777216:
+        parser.error("--max-field-chars must be from 1 to 16777216")
     if args.max_record_chars is not None and not 1 <= args.max_record_chars <= 16777216:
         parser.error("--max-record-chars must be from 1 to 16777216")
     if args.max_header_chars is not None and not 1 <= args.max_header_chars <= 16777216:
@@ -854,6 +877,12 @@ def main(argv=None):
         options["casefold_headers"] = args.casefold_headers
     if args.input_column is not None:
         options["input_columns"] = args.input_column
+    if args.decimal != ".":
+        options["decimal"] = args.decimal
+    if args.thousands is not None:
+        options["thousands"] = args.thousands
+    if args.max_field_chars is not None:
+        options["max_field_chars"] = args.max_field_chars
     if args.strip_headers:
         options["strip_headers"] = True
     if args.quotechar != chr(34):

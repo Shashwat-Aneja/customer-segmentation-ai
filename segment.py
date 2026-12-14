@@ -90,9 +90,14 @@ def _snapshot_csv_input(csv_file, max_bytes, encoding):
 
 
 @contextmanager
-def _local_csv_source(source, compression="infer"):
+def _local_csv_source(source, compression="infer", zip_member=None):
     if compression not in ("infer", "none", "gzip", "bz2", "xz", "zip", "detect", None):
         raise ValueError("compression must be infer, none, gzip, bz2, xz, zip or detect.")
+    if zip_member is not None:
+        if not isinstance(zip_member, str) or not zip_member or "\x00" in zip_member:
+            raise ValueError("zip_member must be a nonempty ZIP member name without NUL.")
+        if not isinstance(source, (str, os.PathLike)) or (isinstance(source, str) and "://" in source):
+            raise ValueError("zip_member requires a local ZIP path.")
     if compression is None:
         compression = "none"
     if not isinstance(source, (str, os.PathLike)) or (isinstance(source, str) and "://" in source):
@@ -117,6 +122,8 @@ def _local_csv_source(source, compression="infer"):
             suffix = (".gz" if magic.startswith(b"\x1f\x8b") else ".bz2" if magic.startswith(b"BZh") else ".xz" if magic.startswith(b"\xfd7zXZ\x00") else ".zip" if magic[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08") else "")
         else:
             suffix = Path(source).suffix.lower() if compression == "infer" else {"none": "", "gzip": ".gz", "bz2": ".bz2", "xz": ".xz", "zip": ".zip"}[compression]
+        if zip_member is not None and suffix != ".zip":
+            raise ValueError("zip_member requires ZIP compression.")
         if suffix == ".gz":
             raw = stack.enter_context(gzip.GzipFile(fileobj=raw))
         elif suffix == ".bz2":
@@ -127,6 +134,10 @@ def _local_csv_source(source, compression="infer"):
             try:
                 archive = stack.enter_context(zipfile.ZipFile(raw))
                 members = [member for member in archive.infolist() if not member.is_dir()]
+                if zip_member is not None:
+                    members = [item for item in members if item.orig_filename == zip_member]
+                    if len(members) != 1:
+                        raise ValueError("zip_member must match exactly one non-directory entry.")
                 if len(members) != 1:
                     raise ValueError("ZIP CSV input must contain exactly one regular member.")
                 member_type = stat.S_IFMT(members[0].external_attr >> 16) if members[0].create_system == 3 else 0
@@ -218,7 +229,7 @@ def _detect_csv_encoding(source):
     return "utf-8"
 
 
-def _read_csv_input(csv_file, delimiter=",", max_rows=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None, quotechar=chr(34), strip_headers=False, compression="infer", max_columns=None, expected_columns=None, max_header_chars=None, keep_na_text=False, normalize_headers=False, na_values=None, max_record_chars=None, casefold_headers=False, input_columns=None, decimal=".", thousands=None, max_field_chars=None, escapechar=None, max_records=None, require_record_terminator=False, max_decoded_chars=None, expected_records=None, **options):
+def _read_csv_input(csv_file, delimiter=",", max_rows=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None, quotechar=chr(34), strip_headers=False, compression="infer", max_columns=None, expected_columns=None, max_header_chars=None, keep_na_text=False, normalize_headers=False, na_values=None, max_record_chars=None, casefold_headers=False, input_columns=None, decimal=".", thousands=None, max_field_chars=None, escapechar=None, max_records=None, require_record_terminator=False, max_decoded_chars=None, expected_records=None, zip_member=None, **options):
     if expected_records is not None and (type(expected_records) is not int or expected_records < 0):
         raise ValueError("expected_records must be an integer of at least 0.")
     if max_decoded_chars is not None and (type(max_decoded_chars) is not int or max_decoded_chars < 1):
@@ -292,7 +303,7 @@ def _read_csv_input(csv_file, delimiter=",", max_rows=None, encoding="utf-8", ma
         raise ValueError("max_bytes must be an integer from 1 to 67108864.")
     if expected_sha256 is not None and (not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected_sha256)):
         raise ValueError("expected_sha256 must be a 64-character hexadecimal digest.")
-    with _local_csv_source(csv_file, **({"compression": compression} if compression != "infer" else {})) as csv_file:
+    with _local_csv_source(csv_file, **({"zip_member": zip_member} if zip_member is not None else {}), **({"compression": compression} if compression != "infer" else {})) as csv_file:
         if encoding == "detect":
             encoding = _detect_csv_encoding(csv_file)
         if expected_sha256 is not None:
@@ -719,7 +730,7 @@ def select_cluster_count(features, max_clusters=6, random_state=42, feature_weig
     return best_count
 
 
-def segment_customers(csv_file, n_clusters=3, auto_clusters=False, max_display_rows=20, delimiter=",", random_state=42, id_column=None, include_distances=False, max_rows=None, auto_max_clusters=6, spend_weight=1.0, visits_weight=1.0, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None, quotechar=chr(34), strip_headers=False, compression="infer", max_columns=None, expected_columns=None, max_header_chars=None, keep_na_text=False, normalize_headers=False, na_values=None, max_record_chars=None, casefold_headers=False, input_columns=None, decimal=".", thousands=None, max_field_chars=None, escapechar=None, max_records=None, require_record_terminator=False, max_decoded_chars=None, expected_records=None):
+def segment_customers(csv_file, n_clusters=3, auto_clusters=False, max_display_rows=20, delimiter=",", random_state=42, id_column=None, include_distances=False, max_rows=None, auto_max_clusters=6, spend_weight=1.0, visits_weight=1.0, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None, quotechar=chr(34), strip_headers=False, compression="infer", max_columns=None, expected_columns=None, max_header_chars=None, keep_na_text=False, normalize_headers=False, na_values=None, max_record_chars=None, casefold_headers=False, input_columns=None, decimal=".", thousands=None, max_field_chars=None, escapechar=None, max_records=None, require_record_terminator=False, max_decoded_chars=None, expected_records=None, zip_member=None):
     try:
         weights = [spend_weight, visits_weight]
         if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float)) or not np.isfinite(v) or not 1e-12 <= v <= 1000 for v in weights):
@@ -736,7 +747,7 @@ def segment_customers(csv_file, n_clusters=3, auto_clusters=False, max_display_r
             raise ValueError("max_display_rows must be a positive integer.")
         if id_column is not None and (not isinstance(id_column, str) or not id_column.strip() or id_column in FEATURE_COLUMNS or id_column in {"segment", "segment_name"}):
             raise ValueError("Customer ID column must be a distinct source identifier.")
-        df = _read_csv_input(csv_file, delimiter, **({"expected_records": expected_records} if expected_records is not None else {}),  **({"max_decoded_chars": max_decoded_chars} if max_decoded_chars is not None else {}),  **({"require_record_terminator": require_record_terminator} if require_record_terminator is not False else {}),  **({"max_records": max_records} if max_records is not None else {}),  **({"escapechar": escapechar} if escapechar is not None else {}),  **({"max_field_chars": max_field_chars} if max_field_chars is not None else {}),  **({"thousands": thousands} if thousands is not None else {}),  **({"decimal": decimal} if decimal != "." else {}),  **({"input_columns": input_columns} if input_columns is not None else {}),  **({"casefold_headers": casefold_headers} if casefold_headers is not False else {}),  **({"max_record_chars": max_record_chars} if max_record_chars is not None else {}),  **({"na_values": na_values} if na_values is not None else {}),  **({"normalize_headers": normalize_headers} if normalize_headers is not False else {}),  **({"keep_na_text": keep_na_text} if keep_na_text is not False else {}),  **({"max_header_chars": max_header_chars} if max_header_chars is not None else {}),  **({"expected_columns": expected_columns} if expected_columns is not None else {}),  **({"max_columns": max_columns} if max_columns is not None else {}),  **({"compression": compression} if compression != "infer" else {}),  **({"strip_headers": strip_headers} if strip_headers is not False else {}), **({"quotechar": quotechar} if quotechar != chr(34) else {}), **({"column_map": column_map} if column_map is not None else {}), **({"skip_initial_space": skip_initial_space} if skip_initial_space is not False else {}), **({"expected_sha256": expected_sha256} if expected_sha256 is not None else {}), **({"max_bytes": max_bytes} if max_bytes is not None else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"max_rows": max_rows} if max_rows is not None else {}), **({"converters": {id_column: lambda value: "__id__" + value}} if id_column is not None else {}))
+        df = _read_csv_input(csv_file, delimiter, **({"zip_member": zip_member} if zip_member is not None else {}),  **({"expected_records": expected_records} if expected_records is not None else {}),  **({"max_decoded_chars": max_decoded_chars} if max_decoded_chars is not None else {}),  **({"require_record_terminator": require_record_terminator} if require_record_terminator is not False else {}),  **({"max_records": max_records} if max_records is not None else {}),  **({"escapechar": escapechar} if escapechar is not None else {}),  **({"max_field_chars": max_field_chars} if max_field_chars is not None else {}),  **({"thousands": thousands} if thousands is not None else {}),  **({"decimal": decimal} if decimal != "." else {}),  **({"input_columns": input_columns} if input_columns is not None else {}),  **({"casefold_headers": casefold_headers} if casefold_headers is not False else {}),  **({"max_record_chars": max_record_chars} if max_record_chars is not None else {}),  **({"na_values": na_values} if na_values is not None else {}),  **({"normalize_headers": normalize_headers} if normalize_headers is not False else {}),  **({"keep_na_text": keep_na_text} if keep_na_text is not False else {}),  **({"max_header_chars": max_header_chars} if max_header_chars is not None else {}),  **({"expected_columns": expected_columns} if expected_columns is not None else {}),  **({"max_columns": max_columns} if max_columns is not None else {}),  **({"compression": compression} if compression != "infer" else {}),  **({"strip_headers": strip_headers} if strip_headers is not False else {}), **({"quotechar": quotechar} if quotechar != chr(34) else {}), **({"column_map": column_map} if column_map is not None else {}), **({"skip_initial_space": skip_initial_space} if skip_initial_space is not False else {}), **({"expected_sha256": expected_sha256} if expected_sha256 is not None else {}), **({"max_bytes": max_bytes} if max_bytes is not None else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"max_rows": max_rows} if max_rows is not None else {}), **({"converters": {id_column: lambda value: "__id__" + value}} if id_column is not None else {}))
         if id_column is not None:
             if id_column not in df.columns:
                 raise ValueError("Customer ID column was not found.")
@@ -905,6 +916,7 @@ def main(argv=None):
     parser.add_argument("--require-record-terminator", action="store_true", help="Require each nonempty raw data record to end with CR/LF/CRLF")
     parser.add_argument("--max-decoded-chars", type=int, help="Limit decoded characters including the header, leading whitespace and line endings")
     parser.add_argument("--expected-records", type=int, help="Require exactly this many source body records including blanks")
+    parser.add_argument("--zip-member", help="Exact member name within a local ZIP archive")
     args = parser.parse_args(argv)
     if args.max_field_chars is not None and not 1 <= args.max_field_chars <= 16777216:
         parser.error("--max-field-chars must be from 1 to 16777216")
@@ -1006,6 +1018,8 @@ def main(argv=None):
         options["max_decoded_chars"] = args.max_decoded_chars
     if args.expected_records is not None:
         options["expected_records"] = args.expected_records
+    if args.zip_member is not None:
+        options["zip_member"] = args.zip_member
     if args.strip_headers:
         options["strip_headers"] = True
     if args.quotechar != chr(34):
